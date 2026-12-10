@@ -1,6 +1,6 @@
 {
   "name": "dsh-turn-notify",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DSH turn-completion notifications with per-turn freshness checks and non-blocking in-page fallback.",
   "type": "module",
   "main": "lib/index.js",

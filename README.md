@@ -106,7 +106,7 @@ cd ~/Documents/deepseek-harness/default-workspace/dsh-turn-notify
 node --test test/*.test.mjs
 ```
 
-运行日志：`~/.dsh/turn-notify.log`（投影注册、追加失败等）。
+插件从 `DSH_HOME` 加载宿主依赖，并将投影注册、追加失败等记录写入该目录的 `turn-notify.log`。默认目录为 `~/.dsh`。
 
 ## 回滚
 
