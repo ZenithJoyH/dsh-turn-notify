@@ -320,3 +320,17 @@ test('系统通知不可用时才用页内 toast 兜底', async () => {
   assert.deepEqual(ctx.opened, ['s2'], '点「查看」跳到对应会话')
   ctx.dispose()
 })
+
+test('连续两个审批 ID 各提醒一次，首个投影延迟到达也不重复', async () => {
+  const env = makeEnv()
+  const mod = await env.load()
+  const row = { running: true, pendingInteraction: 'approval', projectionValues: {} }
+  const ctx = makeCtx({ s1: row })
+  mod.apply(ctx)
+  for (const id of ['first', 'first', 'second', 'second']) {
+    row.projectionValues['dsh-turn-notify-approval'] = { id, toolName: 'test' }
+    ctx.fire()
+  }
+  assert.equal(env.notifications.length, 2)
+  ctx.dispose()
+})
