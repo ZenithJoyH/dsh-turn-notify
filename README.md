@@ -13,10 +13,11 @@
 | 文件 | 作用 |
 | --- | --- |
 | `lib/index.js` | 宿主侧：订阅 `session/event`，在 `turn/end` 生成通知并写会话日志 + 投影 |
-| `lib/client.js` | 客户端侧：监听会话列表 running 边沿，校验投影新鲜度后推送 |
+| `lib/client.js` | 客户端侧：订阅会话控制流，按投影序号判断是否推送 |
 | `cordis.patch.yml` | bundle 挂载（id `dsh-turn-notify`） |
 | `test/host.test.mjs` | 宿主单测：通知文案、轮次身份、投影状态 |
-| `test/client.test.mjs` | 客户端单测：旧投影不推送、新投影推送、toast 兜底不拦截鼠标 |
+| `test/client.test.mjs` | 客户端单测：真实控制基线/增量、通知点击、审批提醒、toast 兜底 |
+| `test/control-client.test.mjs` | 控制订阅单测：真实基线不重播、持久序号去重、重连/释放及审批后的完成规则 |
 
 ## 关键设计：轮次身份
 
@@ -32,29 +33,22 @@ source: { kind: 'plugin:dsh-turn-notify', reasonKind, titleText, turn, endedAt }
 { kind, title, text, turn, endedAt, seq }
 ```
 
-客户端在会话进入 `running: true` 时记下当时的投影 `seq` 和墙钟时间；轮次结束时：
+客户端在 DSH 0.4.0-alpha.1 上直接订阅会话控制流。`baseline` 只建立持久 `seq` 水位，**不会**重播旧完成通知；`projection` 中 `dsh-turn-notify` 的 `seq` 严格大于已提醒水位时，才从该轮完整值取标题和正文。`seq` 相同、早于水位或重放都不提醒，不依赖列表刚好刷新到某个瞬间。
 
-- 投影 `endedAt` 必须不早于本轮开始（-1.5s 容忍）；
-- 或不带 `endedAt` 的旧宿主上，`seq` 必须大于基线；
-
-否则继续轮询（300ms 间隔，最多 8 秒），超时用**通用文案**兜底——绝不把上一轮的正文当成本轮。
+客户端声明 `remote:session` 依赖后订阅控制流。宿主在插件的注入上下文注册会话投影，插件卸载时由宿主释放。
 
 ## 审批 / 提问提醒
 
-- **权限审批**：会话列表快照 `pendingInteraction === 'approval'` 时立即提醒，正文形如
-  「会话「X」需要审批（工具：bash），请前往处理。」；工具名来自宿主审批投影
-  `dsh-turn-notify-approval`（`approval/asked` 写入、`approval/decided` 清空）。
-- **AI 提问**：`pendingInteraction === 'question'` / `'plan-review'` 时提醒
+- **权限审批**：由 `uiSession.pendingInteractions` 中真实的待处理审批对象提醒，正文含会话名和工具名。同一对象只提醒一次；下一次审批会再次提醒。审批后的对应完成不叠加“任务已完成”，之后的新一轮仍会正常提醒。
+- **AI 提问**：真实待处理对象为 `question` / `plan-review` 时提醒
   「会话「X」正在等待你的回答」。
 - 同一次审批/提问只提醒一次；两者都不依赖 `running` 边沿，点通知同样会跳到对应会话。
 
 ## 哪些会话会提醒
 
 - **主会话**：完成 / 出错 / 中止 / 阻塞 / 达到上限时提醒；
-- **子代理会话**（`origin === 'subagent'`）：不提醒——宿主侧不写投影，客户端也直接跳过，
-  否则每个子代理轮次都会在超时后弹一条「任务已结束」噪音；
-- 从未产生过通知投影的会话：即使超时也不发兜底通知（基线为 0 直接静默），只有
-  曾经正常通知过的会话在投影迟到时才用通用文案保底。
+- **子代理会话**（`origin === 'subagent'`）：不提醒——宿主侧不写投影，客户端也直接跳过；
+- 完成通知由控制帧直接驱动，超时不会产生通用提醒。
 
 ## 点击通知跳转
 
@@ -62,11 +56,8 @@ source: { kind: 'plugin:dsh-turn-notify', reasonKind, titleText, turn, endedAt }
 
 1. **已作为主会话打开的会话**（会话列表 `retainedBy.mainView > 0`）：一律走主视图，
    即使它曾在 sidechat 里出现过（「打开成对话」会留下历史线程记录，不能只按记录判断）；
-2. **sidechat 子会话**：查 `localStorage['dsh.sidechat.v1.threads.<parentId>']` 找到父会话，
-   再走 `ctx.get('sidebarRight').openTab('side-chat', {params:{parentSessionId, childId}})`，
-   开在**右侧边栏**里；
-3. **普通会话**：`ctx.get('uiWorkspace').openSession(sessionId)`——侧栏点击会话时走的入口；
-3. 旧宿主退回 `ctx.sessions.open()`，再不行只聚焦窗口。
+2. **sidechat 子会话**会打开对应的父会话，保留主视图中的对话。
+3. **普通会话**通过 `uiWorkspace.openSession(sessionId)` 打开。
 
 > `ctx.sessions` 上并没有 `open()`，之前用它只会得到 `open-missing`。
 
@@ -88,30 +79,16 @@ DSH 也会被强行带到某个会话，体验不可接受。（早期版本有�
 会话「需要审批的会话」需要审批（工具：bash），请前往处理。
 ```
 
-## 安装
+## 安装和验证
 
-已在 `~/.dsh/profiles/desktop` 安装：
+在 DSH 的插件管理页安装或启用 `dsh-turn-notify`。如果已启用其他会话通知插件，可以停用其中一套，避免重复提醒。更新宿主代码后，完全退出再打开 DSH。
 
-- `package.json` 依赖加 `"dsh-turn-notify": "link:.../dsh-turn-notify"`；
-- `node_modules/dsh-turn-notify` 指向本目录；
-- `dsh.profile.bundles` 加入 `dsh-turn-notify`（同时移除了旧的
-  `@telosmaylx/dsh-session-notify`，避免两套通知重复弹）。
-
-**宿主侧改动需要重启 DSH 才生效**；之后刷新页面即可。
-
-## 验证
+在插件仓库根目录运行测试。
 
 ```bash
-cd ~/Documents/deepseek-harness/default-workspace/dsh-turn-notify
 node --test test/*.test.mjs
 ```
 
 插件从 `DSH_HOME` 加载宿主依赖，并将投影注册、追加失败等记录写入该目录的 `turn-notify.log`。默认目录为 `~/.dsh`。
 
-## 回滚
-
-```bash
-cp ~/.dsh/profiles/desktop/package.json.bak-turn-notify ~/.dsh/profiles/desktop/package.json
-```
-
-（该备份是替换前的版本：旧通知插件在 bundles 里、新插件尚未加入。）
+如需停用，在当前配置的插件管理页关闭该插件，重启 DSH。请保留其他插件的配置。

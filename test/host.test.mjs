@@ -33,7 +33,7 @@ function makeCtx() {
       ctx.__projectionRegistry = registry
       cb({ sessionProjections: registry })
     },
-    root: { get: () => undefined },
+    root: { get() { throw new Error("only the injected context owns the projection registry") } },
   }
   ctx.fire = (session, event) => handlers.filter((h) => h.type === 'session/event').forEach((h) => h.fn(session, event))
   return ctx
@@ -66,7 +66,7 @@ test('turn/end 只追加「会话 + 结果」的系统消息，并写入投影',
   })
   ctx.fire(session, { type: 'turn/end', time: 2000, data: { turn: 1, reason: { kind: 'completed' } } })
 
-  // 通知在微任务里追加
+  // 等待宿主完成本次事件发布后再追加通知。
   await new Promise((r) => setTimeout(r, 0))
   assert.equal(session.appended.length, 1)
   const msg = session.appended[0].data

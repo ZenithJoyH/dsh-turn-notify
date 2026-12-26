@@ -1,36 +1,24 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-/** 构造最小浏览器环境：ModuleLoader / Notification / document / rAF。 */
+/** Browser surface for client logic; tests never open a real window. */
 function makeEnv() {
   const notifications = []
   const toasts = []
   let loaded = bundleDef
-
   class FakeNotification {
     static permission = 'granted'
     static requestPermission() { return Promise.resolve('granted') }
-    constructor(title, opts) {
-      this.title = title
-      this.opts = opts
-      notifications.push(this)
-    }
+    constructor(title, opts) { this.title = title; this.opts = opts; notifications.push(this) }
     close() {}
   }
-
-  const element = () => {
-    const el = {
-      style: { cssText: '' },
-      children: [],
-      textContent: '',
-      setAttribute() {},
-      appendChild(child) { this.children.push(child); return child },
-      addEventListener(type, fn) { this.__listeners = this.__listeners || {}; this.__listeners[type] = fn },
-      remove() { this.removed = true },
-    }
-    return el
-  }
-
+  const element = () => ({
+    style: { cssText: '' }, children: [], textContent: '',
+    setAttribute() {},
+    appendChild(child) { this.children.push(child); return child },
+    addEventListener(type, fn) { this.__listeners = this.__listeners || {}; this.__listeners[type] = fn },
+    remove() { this.removed = true },
+  })
   const winListeners = {}
   const docListeners = {}
   const storage = {
@@ -40,21 +28,15 @@ function makeEnv() {
     getItem(k) { return this.data[k] ?? null },
     setItem(k, v) { this.data[k] = String(v) },
   }
-
   const document = {
-    body: {
-      children: [],
-      appendChild(el) { this.children.push(el); toasts.push(el) },
-    },
+    body: { children: [], appendChild(el) { this.children.push(el); toasts.push(el) } },
     querySelector() { return null },
     createElement() { return element() },
     addEventListener(type, fn) { docListeners[type] = fn },
     removeEventListener(type) { delete docListeners[type] },
   }
-
   globalThis.window = {
-    focus() {},
-    localStorage: storage,
+    focus() {}, localStorage: storage,
     addEventListener(type, fn) { winListeners[type] = fn },
     removeEventListener(type) { delete winListeners[type] },
     __ModuleLoader__: { load(def) { loaded = def; bundleDef = def } },
@@ -62,47 +44,90 @@ function makeEnv() {
   globalThis.document = document
   globalThis.Notification = FakeNotification
   globalThis.requestAnimationFrame = (fn) => fn()
-
   return {
-    notifications,
-    toasts,
-    winListeners,
-    docListeners,
-    load: async () => {
+    notifications, toasts, winListeners, docListeners,
+    async load() {
       await import('../lib/client.js')
-      assert.ok(bundleDef, 'client bundle 已注册')
+      assert.ok(bundleDef, 'client bundle registered')
       loaded = bundleDef
       return loaded.factory(() => { throw new Error('no require') })
     },
   }
 }
 
+const KEY = 'dsh-turn-notify'
+const waitFor = async () => { await new Promise((resolve) => setImmediate(resolve)) }
+let bundleDef = null
+
 function makeCtx(byId, options = {}) {
-  const listeners = []
+  const listeners = new Set()
+  const pendingListeners = new Set()
   const opened = []
-  return {
-    opened,
-    sidebarTabs: [],
-    get(name) {
-      if (name === 'sidebarRight' && options.sidebar) return options.sidebar
-      if (name !== 'uiWorkspace' || options.noWorkspace) return undefined
-      return { openSession(id) { opened.push(id) } }
+  const pending = options.pending ?? new Map()
+  let ready
+  let stopped
+  const control = {
+    async *[Symbol.asyncIterator]() {
+      while (!stopped) {
+        const frame = await new Promise((resolve) => { ready = resolve })
+        ready = undefined
+        if (frame === null) return
+        yield frame
+      }
     },
+  }
+  return {
+    opened, pending,
+    async baseline(id, seq, notice) {
+      await waitFor()
+      assert.equal(typeof ready, 'function', 'real control adapter must await next baseline')
+      ready({ type: 'baseline', value: { projections: { [id]: { asOfSeq: seq, values: { [KEY]: notice } } } } })
+      await waitFor(); await waitFor()
+    },
+    async projection(id, seq, body, supplied = {}) {
+      await waitFor()
+      assert.equal(typeof ready, 'function', 'control adapter must be listening for the completion frame')
+      ready({ type: 'projection', sessionId: id, seq, changes: [{ key: KEY, val: { seq, title: '任务已完成', endedAt: Date.now(), text: body, ...supplied } }] })
+      await waitFor(); await waitFor()
+    },
+    get(name) {
+      if (name === 'uiSession') return { pendingInteractions: {
+        getSnapshot: () => pending,
+        subscribe: (fn) => { pendingListeners.add(fn); return () => pendingListeners.delete(fn) },
+      } }
+      if (name !== 'uiWorkspace' || options.noWorkspace) return undefined
+      return { openSession(id) { if (options.refuseWorkspace) return false; opened.push(id) } }
+    },
+    firePending() { pendingListeners.forEach((fn) => fn()) },
+    pendingListenerCount: () => pendingListeners.size,
     sessions: {
       open(id) { opened.push(id) },
       list: {
         getSnapshot: () => ({ byId }),
-        subscribe(fn) { listeners.push(fn); return () => {} },
+        subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
       },
+    },
+    remote: {
+      $stream({ open }) {
+        const iterator = open(new AbortController().signal)[Symbol.asyncIterator]()
+        return {
+          [Symbol.asyncIterator]() { return this },
+          async next() {
+            const item = await iterator.next()
+            if (item.done) return item
+            // The adapter's iterator entry, unlike an async generator yield, is consumed directly.
+            return { done: false, value: { value: item.value, generation: 0, accept() {} } }
+          },
+          dispose() { stopped = true; ready?.(null); return iterator.return?.() },
+        }
+      },
+      session: { control: () => control },
     },
     effect(fn) { this.__dispose = fn() },
     fire() { listeners.forEach((fn) => fn()) },
     dispose() { if (this.__dispose) this.__dispose() },
   }
 }
-
-const KEY = 'dsh-turn-notify'
-let bundleDef = null
 
 test('旧投影不会触发推送，新投影才推送（内容对应本轮）', async () => {
   const env = makeEnv()
@@ -115,23 +140,19 @@ test('旧投影不会触发推送，新投影才推送（内容对应本轮）',
     },
   }
   const ctx = makeCtx(byId)
-  mod.apply(ctx) // 首帧：running=true，记录基线
+  mod.apply(ctx)
+  await ctx.baseline('s1', 5, { seq: 5, endedAt: 1000, text: '会话「旧任务」已完成。', title: '任务已完成' }) // 已建立基线；列表只是同一轮结束的提示
 
   // 本轮结束，但投影仍是上一轮的
   byId.s1.running = false
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 350))
+  await waitFor()
   assert.equal(env.notifications.length, 0, '旧投影不得推送')
 
   // 新投影到达（endedAt 晚于本轮开始）
-  byId.s1.projectionValues[KEY] = {
-    seq: 9,
-    endedAt: Date.now(),
-    text: '会话「排查通知」已完成：修好了。',
-    title: '任务已完成',
-  }
+  await ctx.projection('s1', 9, '会话「排查通知」已完成：修好了。')
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 400))
+  await waitFor()
   assert.equal(env.notifications.length, 1)
   assert.match(env.notifications[0].opts.body, /修好了/)
   assert.equal(env.toasts.length, 0, '系统通知成功时不叠页内 toast')
@@ -150,10 +171,11 @@ test('窗口获得焦点不会自动跳转，只有点击通知才跳转', async
   }
   const ctx = makeCtx(byId)
   mod.apply(ctx)
+  await ctx.baseline('s3', 1, { seq: 1, endedAt: 1, text: '', title: '' })
   byId.s3.running = false
-  byId.s3.projectionValues[KEY] = { seq: 2, endedAt: Date.now(), text: '会话「A」已完成。', title: '任务已完成' }
+  await ctx.projection('s3', 2, '会话「A」已完成。', { endedAt: Date.now() })
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 400))
+  await waitFor()
 
   // 不再注册 focus 自动跳转：窗口切回来不会带你去任何会话
   assert.equal(typeof env.winListeners.focus, 'undefined', '不应注册 focus 自动跳转')
@@ -176,15 +198,14 @@ test('sidechat 子会话点击通知时开在右侧边栏，而不是主视图',
   const sidebar = { openTab(kind, opts) { tabs.push({ kind, opts }) } }
   const ctx = makeCtx(byId, { sidebar })
   mod.apply(ctx)
+  await ctx.baseline(Object.keys(byId)[0], 1, { seq: 1, endedAt: 1, text: '', title: '' })
   byId.sc1.running = false
-  byId.sc1.projectionValues[KEY] = { seq: 2, endedAt: Date.now(), text: '会话「侧聊」已完成。', title: '任务已完成' }
+  await ctx.projection('sc1', 2, '会话「侧聊」已完成。', { endedAt: Date.now() })
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 400))
+  await waitFor()
   env.notifications[0].onclick()
-  assert.equal(tabs.length, 1)
-  assert.equal(tabs[0].kind, 'side-chat')
-  assert.deepEqual(tabs[0].opts.params, { parentSessionId: 'parent-1', childId: 'sc1' })
-  assert.deepEqual(ctx.opened, [], '不应打开成主会话')
+  assert.equal(tabs.length, 0, 'sidebar.openTab targets the active host surface, not an arbitrary parent')
+  assert.deepEqual(ctx.opened, ['parent-1'], 'select the owning main conversation instead of opening the child in main')
   ctx.dispose()
 })
 
@@ -204,17 +225,18 @@ test('已作为主会话打开的会话，即使有 sidechat 历史记录也走�
   const sidebar = { openTab(kind, opts) { tabs.push({ kind, opts }) } }
   const ctx = makeCtx(byId, { sidebar })
   mod.apply(ctx)
+  await ctx.baseline(Object.keys(byId)[0], 1, { seq: 1, endedAt: 1, text: '', title: '' })
   byId.wasSide.running = false
-  byId.wasSide.projectionValues[KEY] = { seq: 2, endedAt: Date.now(), text: '会话「引用回复插件」已完成。', title: '任务已完成' }
+  await ctx.projection('wasSide', 2, '会话「引用回复插件」已完成。', { endedAt: Date.now() })
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 400))
+  await waitFor()
   env.notifications[0].onclick()
   assert.equal(tabs.length, 0, '不应再开成侧聊')
   assert.deepEqual(ctx.opened, ['wasSide'], '应打开主会话')
   ctx.dispose()
 })
 
-test('没有 uiWorkspace 服务时退回 sessions.open', async () => {
+test('no workspace control stays on the current view and releases the pending listener', async () => {
   const env = makeEnv()
   const mod = await env.load()
   const byId = {
@@ -222,51 +244,56 @@ test('没有 uiWorkspace 服务时退回 sessions.open', async () => {
   }
   const ctx = makeCtx(byId, { noWorkspace: true })
   mod.apply(ctx)
+  await ctx.baseline('s5', 1, { seq: 1, endedAt: 1, text: '', title: '' })
   byId.s5.running = false
-  byId.s5.projectionValues[KEY] = { seq: 2, endedAt: Date.now(), text: '会话「C」已完成。', title: '任务已完成' }
+  await ctx.projection('s5', 2, '会话「C」已完成。', { endedAt: Date.now() })
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 400))
+  await waitFor()
+  assert.equal(ctx.pendingListenerCount(), 1)
   env.notifications[0].onclick()
-  assert.deepEqual(ctx.opened, ['s5'])
+  assert.deepEqual(ctx.opened, [])
   ctx.dispose()
+  assert.equal(ctx.pendingListenerCount(), 0)
 })
 
 test('审批/提问挂起时立即提醒且同一审批只提醒一次', async () => {
   const env = makeEnv()
   const mod = await env.load()
-  const AKEY = 'dsh-turn-notify-approval'
+  // The actual uiSession snapshot is a Map of class-shaped objects, not a
+  // synthetic pendingInteraction string/projection embedded in list rows.
+  const approval = { key: 'approval:a1', sessionId: 's6', toolName: 'bash' }
   const byId = {
-    s6: {
-      running: true,
-      displayTitle: '审批会话',
-      pendingInteraction: 'approval',
-      projectionValues: { [AKEY]: { id: 'a1', title: '需要权限审批', toolName: 'bash', body: 'x' } },
-    },
+    s6: { running: true, displayTitle: '审批会话', projectionValues: { 'dsh-turn-notify-approval': { id: 'stale', toolName: 'old-tool', body: 'old body' } } },
   }
   const ctx = makeCtx(byId)
   mod.apply(ctx)
+  await ctx.baseline('s6', 1, { seq: 1, title: '任务已完成', text: '', endedAt: 1 })
+  assert.equal(env.notifications.length, 0, 'old projection without a live approval is not a reminder')
+  ctx.pending.set('s6', approval)
+  ctx.firePending()
   assert.equal(env.notifications.length, 1)
   assert.equal(env.notifications[0].title, '需要权限审批')
   assert.match(env.notifications[0].opts.body, /会话「审批会话」需要审批/)
   assert.match(env.notifications[0].opts.body, /bash/)
-  ctx.fire()
-  assert.equal(env.notifications.length, 1, '同一审批不重复提醒')
-
-  // 审批结束后再来一个新审批 → 再提醒一次
-  delete byId.s6.pendingInteraction
-  byId.s6.projectionValues = {}
-  ctx.fire()
-  byId.s6.pendingInteraction = 'approval'
-  byId.s6.projectionValues = { [AKEY]: { id: 'a2', title: '需要权限审批', toolName: 'write', body: 'x' } }
-  ctx.fire()
-  assert.equal(env.notifications.length, 2)
-
-  // 提问挂起 → 提醒
-  byId.s6.pendingInteraction = 'question'
-  ctx.fire()
-  assert.equal(env.notifications.length, 3)
-  assert.equal(env.notifications[2].title, 'AI 正在向你提问')
-  assert.match(env.notifications[2].opts.body, /会话「审批会话」正在等待你的回答/)
+  assert.doesNotMatch(env.notifications[0].opts.body, /old-tool|old body/)
+  ctx.fire(); ctx.firePending()
+  assert.equal(env.notifications.length, 1, 'same pending object does not repeat')
+  await ctx.projection('s6', 2, '审批后完成。')
+  assert.equal(env.notifications.length, 1, 'the completion immediately after approval is absorbed')
+  await ctx.projection('s6', 3, '下一轮正常完成。')
+  assert.equal(env.notifications.length, 2, 'a different next completion still alerts')
+  ctx.pending.delete('s6'); ctx.firePending()
+  const nextApproval = { ...approval, key: 'approval:a2' }
+  ctx.pending.set('s6', nextApproval); ctx.firePending()
+  assert.equal(env.notifications.length, 3, 'new approval object notifies even if descriptor key is reused')
+  ctx.pending.delete('s6'); ctx.firePending()
+  const question = { key: 'question:q1', sessionId: 's6', kind: 'plan-review', questions: [] }
+  ctx.pending.set('s6', question); ctx.firePending()
+  assert.equal(env.notifications.length, 4)
+  assert.equal(env.notifications[3].title, 'AI 正在向你提问')
+  assert.match(env.notifications[3].opts.body, /会话「审批会话」正在等待你的回答/)
+  ctx.pending.set('s6', { ...question, key: 'question:q2' }); ctx.firePending()
+  assert.equal(env.notifications.length, 5)
   ctx.dispose()
 })
 
@@ -283,9 +310,10 @@ test('子代理会话完成不推送（避免「任务已结束」噪音）', as
   }
   const ctx = makeCtx(byId)
   mod.apply(ctx)
+  await ctx.baseline('sub1', 1, { seq: 1, title: '', text: '' })
   byId.sub1.running = false
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 400))
+  await waitFor()
   assert.equal(env.notifications.length, 0)
   assert.equal(env.toasts.length, 0)
   ctx.dispose()
@@ -304,10 +332,11 @@ test('系统通知不可用时才用页内 toast 兜底', async () => {
   }
   const ctx = makeCtx(byId)
   mod.apply(ctx)
+  await ctx.baseline('s2', 1, { seq: 1, endedAt: 1, text: '', title: '' })
   byId.s2.running = false
-  byId.s2.projectionValues[KEY] = { seq: 2, endedAt: Date.now(), text: '会话「降级会话」已完成。', title: '任务已完成' }
+  await ctx.projection('s2', 2, '会话「降级会话」已完成。', { endedAt: Date.now() })
   ctx.fire()
-  await new Promise((r) => setTimeout(r, 400))
+  await waitFor()
   assert.equal(env.notifications.length, 0)
   assert.equal(env.toasts.length, 1, 'toast 兜底出现')
   const toastRoot = env.toasts[0]
@@ -321,16 +350,24 @@ test('系统通知不可用时才用页内 toast 兜底', async () => {
   ctx.dispose()
 })
 
-test('连续两个审批 ID 各提醒一次，首个投影延迟到达也不重复', async () => {
+test('completion freshness uses the durable Host seq when the notification projection already has one', async () => {
   const env = makeEnv()
   const mod = await env.load()
-  const row = { running: true, pendingInteraction: 'approval', projectionValues: {} }
-  const ctx = makeCtx({ s1: row })
+  const byId = { 'new-session': {
+    running: true, displayTitle: 'reattached',
+    projectionValues: { [KEY]: { seq: 12, endedAt: 1, text: 'old text', title: 'old title' } },
+  } }
+  const ctx = makeCtx(byId)
   mod.apply(ctx)
-  for (const id of ['first', 'first', 'second', 'second']) {
-    row.projectionValues['dsh-turn-notify-approval'] = { id, toolName: 'test' }
-    ctx.fire()
-  }
-  assert.equal(env.notifications.length, 2)
+  await ctx.baseline('new-session', 12, { seq: 12, endedAt: 1, text: 'old text', title: 'old title' })
+  byId['new-session'].running = false
+  ctx.fire()
+  await new Promise((resolve) => setTimeout(resolve, 350))
+  assert.equal(env.notifications.length, 0, 'old seq does not become fresh because of wall clock')
+  await ctx.projection('new-session', 13, 'current text', { endedAt: 1, title: 'current title' })
+  ctx.fire()
+  await new Promise((resolve) => setTimeout(resolve, 350))
+  assert.equal(env.notifications.length, 1, 'higher Host seq is sufficient even without a high wall-clock value')
+  assert.equal(env.notifications[0].opts.body, 'current text')
   ctx.dispose()
 })
